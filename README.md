@@ -13,7 +13,7 @@ python -m pip install -r requirements.txt
 python -m streamlit run app.py
 ```
 
-The app opens at <http://localhost:8501>.
+The app opens at http://localhost:8501.
 
 ## Planned project structure
 
