@@ -7,6 +7,13 @@ from typing import Any
 
 import streamlit as st
 
+from backend.document_processing.upload_handler import (
+    DEFAULT_MAX_SIZE_MB,
+    PDFValidationError,
+    get_pdf_metadata,
+    read_uploaded_bytes,
+    validate_pdf,
+)
 from frontend import APP_NAME, APP_STATUS, APP_TAGLINE, APP_VERSION
 
 VIEW_WORKSPACE = "workspace"
@@ -80,15 +87,6 @@ def _render_html(markup: str) -> None:
     st.markdown(cleaned, unsafe_allow_html=True)
 
 
-def _format_file_size(size_bytes: int) -> str:
-    """Format a byte count into a human-readable size label."""
-    if size_bytes < 1024:
-        return f"{size_bytes} B"
-    if size_bytes < 1024 * 1024:
-        return f"{size_bytes / 1024:.1f} KB"
-    return f"{size_bytes / (1024 * 1024):.2f} MB"
-
-
 def _badge_html(text: str, variant: str = "neutral", dot: bool = False) -> str:
     """Return an inline pill badge HTML snippet."""
     safe_text = html.escape(text)
@@ -104,7 +102,9 @@ def init_session_state() -> None:
     defaults: dict[str, Any] = {
         "active_view": VIEW_WORKSPACE,
         "messages": [],
-        "staged_document": None,
+        "uploaded_documents": {},
+        "selected_document_id": None,
+        "upload_feedback": [],
         "show_doc_info": True,
         "show_guide": True,
         "show_examples": True,
@@ -116,10 +116,117 @@ def init_session_state() -> None:
             st.session_state[key] = value
 
 
-def _clear_staged_document() -> None:
-    """Clear staged PDF metadata and reset the file uploader widget."""
-    st.session_state["staged_document"] = None
+def _clear_uploaded_documents() -> None:
+    """Remove all uploaded PDFs from the current session and reset the uploader."""
+    st.session_state["uploaded_documents"] = {}
+    st.session_state["selected_document_id"] = None
+    st.session_state["upload_feedback"] = []
     st.session_state["uploader_nonce"] += 1
+
+
+def _remove_document(content_hash: str) -> None:
+    """Remove a single validated document from the current session."""
+    documents: dict[str, dict[str, Any]] = st.session_state["uploaded_documents"]
+    removed = documents.pop(content_hash, None)
+    if st.session_state.get("selected_document_id") == content_hash:
+        st.session_state["selected_document_id"] = next(iter(documents), None)
+    if removed is not None:
+        st.session_state["upload_feedback"] = [
+            {
+                "level": "info",
+                "message": f"Removed '{removed['filename']}' from the current session.",
+            }
+        ]
+
+
+def _page_label(page_count: int) -> str:
+    """Return a singular/plural page count label."""
+    return f"{page_count} page" if page_count == 1 else f"{page_count} pages"
+
+
+def _process_uploaded_files(uploaded_files: list[Any]) -> None:
+    """Validate uploaded PDFs, deduplicate by content hash, and save to session state."""
+    documents: dict[str, dict[str, Any]] = st.session_state["uploaded_documents"]
+    feedback: list[dict[str, str]] = []
+
+    for uploaded_file in uploaded_files:
+        try:
+            result = validate_pdf(uploaded_file, max_size_mb=DEFAULT_MAX_SIZE_MB)
+        except PDFValidationError as exc:
+            feedback.append({"level": "error", "message": exc.message})
+            continue
+
+        if result.content_hash in documents:
+            existing_name = documents[result.content_hash]["filename"]
+            feedback.append(
+                {
+                    "level": "warning",
+                    "message": (
+                        f"Skipped duplicate '{result.filename}': identical content is "
+                        f"already uploaded as '{existing_name}'."
+                    ),
+                }
+            )
+            continue
+
+        try:
+            metadata = get_pdf_metadata(uploaded_file)
+            pdf_bytes = read_uploaded_bytes(
+                uploaded_file,
+                max_bytes=DEFAULT_MAX_SIZE_MB * 1024 * 1024,
+            )
+        except PDFValidationError as exc:
+            feedback.append({"level": "error", "message": exc.message})
+            continue
+
+        documents[result.content_hash] = {
+            "id": result.content_hash,
+            "content_hash": result.content_hash,
+            "filename": str(metadata["filename"]),
+            "file_type": "PDF",
+            "mime_type": "application/pdf",
+            "size_bytes": int(metadata["size_bytes"]),
+            "formatted_size": str(metadata["formatted_size"]),
+            "page_count": int(metadata["page_count"]),
+            "data": pdf_bytes,
+            "status": "Validated · Not processed",
+        }
+
+        if st.session_state.get("selected_document_id") is None:
+            st.session_state["selected_document_id"] = result.content_hash
+
+        feedback.append(
+            {
+                "level": "success",
+                "message": (
+                    f"Uploaded '{metadata['filename']}' "
+                    f"({_page_label(int(metadata['page_count']))}, "
+                    f"{metadata['formatted_size']})."
+                ),
+            }
+        )
+
+    st.session_state["upload_feedback"] = feedback
+    st.session_state["uploader_nonce"] += 1
+
+
+def _render_upload_feedback() -> None:
+    """Display validation feedback messages from the most recent upload action."""
+    feedback: list[dict[str, str]] = st.session_state.get("upload_feedback", [])
+    if not feedback:
+        return
+
+    for item in feedback:
+        level = item.get("level", "info")
+        message = item.get("message", "")
+        if level == "success":
+            st.success(message, icon=":material/check_circle:")
+        elif level == "warning":
+            st.warning(message, icon=":material/warning:")
+        elif level == "error":
+            st.error(message, icon=":material/error:")
+        else:
+            st.info(message, icon=":material/info:")
 
 
 def _start_new_conversation() -> None:
@@ -236,82 +343,59 @@ def render_sidebar() -> str:
 
 
 def render_document_upload(key_prefix: str = "workspace") -> None:
-    """Render the PDF upload section without performing backend processing."""
+    """Render the multi-PDF upload section backed by real validation."""
     with st.container(border=True, key=f"dm_card_upload_{key_prefix}"):
-        badge = _badge_html("PDF only", variant="blue")
+        badge = _badge_html(f"PDF only · Max {DEFAULT_MAX_SIZE_MB} MB", variant="blue")
         _render_html(
             f"""
             <div class="dm-card-header">
-            <p class="dm-card-title">Upload Document</p>
+            <p class="dm-card-title">Upload Documents</p>
             {badge}
             </div>
             <p class="dm-card-desc">
-            Select a PDF file to stage it in the workspace. Text extraction, chunking,
-            and indexing will run automatically once the backend pipeline is connected.
+            Upload one or more PDF documents. Each file is verified for format,
+            signature, readability, password protection, and size (up to
+            {DEFAULT_MAX_SIZE_MB} MB). Files remain in this session only and are not
+            saved to disk or parsed for text yet.
             </p>
             """
         )
 
         uploader_key = f"pdf_uploader_{key_prefix}_{st.session_state['uploader_nonce']}"
-        uploaded_file = st.file_uploader(
-            "Upload a PDF document",
+        uploaded_files = st.file_uploader(
+            "Upload one or more PDF documents (max 20 MB each)",
             type=["pdf"],
-            accept_multiple_files=False,
+            accept_multiple_files=True,
             label_visibility="collapsed",
             key=uploader_key,
         )
 
-        # Store only lightweight browser-reported metadata. Do not parse or save bytes.
-        if uploaded_file is not None:
-            st.session_state["staged_document"] = {
-                "name": uploaded_file.name,
-                "type": uploaded_file.type or "application/pdf",
-                "size_bytes": int(uploaded_file.size),
-            }
+        if uploaded_files:
+            _process_uploaded_files(uploaded_files)
+            st.rerun()
 
-        staged = st.session_state.get("staged_document")
-        if staged is not None:
-            safe_name = html.escape(staged["name"])
-            safe_size = html.escape(_format_file_size(staged["size_bytes"]))
-            _render_html(
-                f"""
-                <div class="dm-staged-bar">
-                <span>
-                <strong>Staged (not processed):</strong> {safe_name} ({safe_size}).
-                PDF parsing and vector indexing are pending backend integration, so this
-                file is not saved to disk or analyzed yet.
-                </span>
-                </div>
-                """
-            )
-            col_spacer, col_clear = st.columns([3.5, 1.2])
-            with col_clear:
-                if st.button(
-                    "Remove file",
-                    icon=":material/close:",
-                    use_container_width=True,
-                    key=f"clear_doc_{key_prefix}",
-                ):
-                    _clear_staged_document()
-                    st.rerun()
+        _render_upload_feedback()
 
+        doc_count = len(st.session_state.get("uploaded_documents", {}))
+        count_label = f"{doc_count} file" if doc_count == 1 else f"{doc_count} files"
         _render_html(
-            """
+            f"""
             <div class="dm-meta-strip">
-            <span><strong>Supported format:</strong> PDF (.pdf)</span>
-            <span><strong>Mode:</strong> Single document preview</span>
-            <span><strong>Pipeline:</strong> Awaiting integration</span>
+            <span><strong>Accepted:</strong> PDF (.pdf)</span>
+            <span><strong>Limit:</strong> {DEFAULT_MAX_SIZE_MB} MB per file</span>
+            <span><strong>In session:</strong> {count_label}</span>
+            <span><strong>Storage:</strong> Session memory only</span>
             </div>
             """
         )
 
 
 def render_document_info_panel() -> None:
-    """Render document metadata fields with honest empty or staged states."""
-    staged = st.session_state.get("staged_document")
+    """Render metadata for the selected validated PDF, or an empty state."""
+    documents: dict[str, dict[str, Any]] = st.session_state.get("uploaded_documents", {})
 
     with st.container(border=True, key="dm_card_doc_info"):
-        if staged is None:
+        if not documents:
             status_badge = _badge_html("No document", variant="neutral", dot=True)
             _render_html(
                 f"""
@@ -322,7 +406,7 @@ def render_document_info_panel() -> None:
                 <div class="dm-kv-list">
                 <div class="dm-kv-row">
                 <span class="dm-kv-label">Document name</span>
-                <span class="dm-kv-value dm-kv-empty">None selected</span>
+                <span class="dm-kv-value dm-kv-empty">None uploaded</span>
                 </div>
                 <div class="dm-kv-row">
                 <span class="dm-kv-label">File type</span>
@@ -338,72 +422,177 @@ def render_document_info_panel() -> None:
                 </div>
                 </div>
                 <div class="dm-footnote">
-                Metadata and page counts will populate automatically once PDF processing
-                is integrated.
+                Upload a valid PDF to inspect its file size and page count. Text
+                extraction and indexing are not implemented yet.
                 </div>
                 """
             )
-        else:
-            safe_name = html.escape(staged["name"])
-            safe_type = html.escape("PDF (.pdf)")
-            safe_size = html.escape(_format_file_size(staged["size_bytes"]))
-            status_badge = _badge_html("Pending backend", variant="amber", dot=True)
-            _render_html(
-                f"""
-                <div class="dm-card-header">
-                <p class="dm-card-title">Document Information</p>
-                {status_badge}
-                </div>
-                <div class="dm-kv-list">
-                <div class="dm-kv-row">
-                <span class="dm-kv-label">Document name</span>
-                <span class="dm-kv-value" title="{safe_name}">{safe_name}</span>
-                </div>
-                <div class="dm-kv-row">
-                <span class="dm-kv-label">File type</span>
-                <span class="dm-kv-value">{safe_type}</span>
-                </div>
-                <div class="dm-kv-row">
-                <span class="dm-kv-label">File size</span>
-                <span class="dm-kv-value">{safe_size}</span>
-                </div>
-                <div class="dm-kv-row">
-                <span class="dm-kv-label">Number of pages</span>
-                <span class="dm-kv-value dm-kv-empty">Not processed</span>
-                </div>
-                <div class="dm-kv-row">
-                <span class="dm-kv-label">Processing status</span>
-                <span class="dm-kv-value">Awaiting pipeline</span>
-                </div>
-                </div>
-                <div class="dm-footnote">
-                Only browser-reported file details are shown. Page extraction is not
-                implemented yet.
-                </div>
-                """
-            )
+            return
 
+        doc_ids = list(documents.keys())
+        selected_id = st.session_state.get("selected_document_id")
+        if selected_id not in documents:
+            selected_id = doc_ids[0]
+            st.session_state["selected_document_id"] = selected_id
 
-def render_recent_documents(compact: bool = True) -> None:
-    """Render the recent documents section with an authentic empty state."""
-    with st.container(border=True, key=f"dm_card_recent_{'sm' if compact else 'lg'}"):
+        status_badge = _badge_html("Not processed", variant="amber", dot=True)
         _render_html(
-            """
+            f"""
             <div class="dm-card-header">
-            <p class="dm-card-title">Recent Documents</p>
+            <p class="dm-card-title">Document Information</p>
+            {status_badge}
             </div>
-            <p class="dm-card-desc">Processed PDFs will appear here once storage is enabled.</p>
             """
         )
+
+        if len(doc_ids) > 1:
+            selected_id = st.selectbox(
+                "Inspect document",
+                options=doc_ids,
+                index=doc_ids.index(selected_id),
+                format_func=lambda doc_id: documents[doc_id]["filename"],
+                key="doc_info_selector",
+            )
+            st.session_state["selected_document_id"] = selected_id
+
+        doc = documents[selected_id]
+        safe_name = html.escape(doc["filename"])
+        safe_size = html.escape(doc["formatted_size"])
+        safe_pages = html.escape(_page_label(doc["page_count"]))
+
+        _render_html(
+            f"""
+            <div class="dm-kv-list">
+            <div class="dm-kv-row">
+            <span class="dm-kv-label">Document name</span>
+            <span class="dm-kv-value" title="{safe_name}">{safe_name}</span>
+            </div>
+            <div class="dm-kv-row">
+            <span class="dm-kv-label">File type</span>
+            <span class="dm-kv-value">PDF (.pdf)</span>
+            </div>
+            <div class="dm-kv-row">
+            <span class="dm-kv-label">File size</span>
+            <span class="dm-kv-value">{safe_size}</span>
+            </div>
+            <div class="dm-kv-row">
+            <span class="dm-kv-label">Number of pages</span>
+            <span class="dm-kv-value">{safe_pages}</span>
+            </div>
+            <div class="dm-kv-row">
+            <span class="dm-kv-label">Processing status</span>
+            <span class="dm-kv-value">Validated &middot; Not processed</span>
+            </div>
+            </div>
+            <div class="dm-footnote">
+            Verified in memory only. Text extraction, chunking, embeddings, and AI
+            question answering are not active yet.
+            </div>
+            """
+        )
+
+
+def _render_document_list(key_prefix: str, compact: bool = True) -> None:
+    """Render uploaded session documents with metadata and remove controls."""
+    documents: dict[str, dict[str, Any]] = st.session_state.get("uploaded_documents", {})
+
+    if not documents:
         render_empty_state(
-            title="No documents yet",
+            title="No documents uploaded",
             description=(
-                "Your workspace has no processed documents. Uploaded files will be listed "
-                "here after backend extraction and indexing are integrated."
+                "Upload one or more valid PDF files to see their name, size, and page "
+                "count here during your session."
             ),
             icon_svg=_EMPTY_DOC_SVG,
             large=not compact,
         )
+        return
+
+    for doc_id, doc in list(documents.items()):
+        safe_name = html.escape(doc["filename"])
+        safe_size = html.escape(doc["formatted_size"])
+        safe_pages = html.escape(_page_label(doc["page_count"]))
+
+        if compact:
+            info_col, btn_col = st.columns([4.2, 0.9], vertical_alignment="center")
+            with info_col:
+                _render_html(
+                    f"""
+                    <div class="dm-doc-item-card">
+                    <div class="dm-doc-item-top">
+                    <span class="dm-pdf-pill">PDF</span>
+                    <span class="dm-doc-name" title="{safe_name}">{safe_name}</span>
+                    </div>
+                    <div class="dm-doc-item-meta">
+                    <span>{safe_size}</span>
+                    <span>&middot;</span>
+                    <span>{safe_pages}</span>
+                    <span>&middot;</span>
+                    <span>Not processed</span>
+                    </div>
+                    </div>
+                    """
+                )
+            with btn_col:
+                if st.button(
+                    "",
+                    icon=":material/delete_outline:",
+                    help=f"Remove {doc['filename']}",
+                    key=f"remove_{key_prefix}_{doc_id[:12]}",
+                    use_container_width=True,
+                ):
+                    _remove_document(doc_id)
+                    st.rerun()
+        else:
+            status_pill = _badge_html("Validated · Not processed", variant="amber", dot=True)
+            info_col, btn_col = st.columns([5.0, 1.0], vertical_alignment="center")
+            with info_col:
+                _render_html(
+                    f"""
+                    <div class="dm-doc-item-card">
+                    <div class="dm-doc-item-top">
+                    <span class="dm-pdf-pill">PDF</span>
+                    <span class="dm-doc-name" title="{safe_name}">{safe_name}</span>
+                    {status_pill}
+                    </div>
+                    <div class="dm-doc-lib-meta">
+                    <span><strong>Size:</strong> {safe_size}</span>
+                    <span><strong>Pages:</strong> {safe_pages}</span>
+                    <span><strong>Storage:</strong> Session memory</span>
+                    </div>
+                    </div>
+                    """
+                )
+            with btn_col:
+                if st.button(
+                    "Remove",
+                    icon=":material/delete_outline:",
+                    key=f"remove_{key_prefix}_{doc_id[:12]}",
+                    use_container_width=True,
+                ):
+                    _remove_document(doc_id)
+                    st.rerun()
+
+
+def render_recent_documents(compact: bool = True) -> None:
+    """Render the uploaded session documents card or an empty state."""
+    documents: dict[str, dict[str, Any]] = st.session_state.get("uploaded_documents", {})
+    count_badge = (
+        _badge_html(f"{len(documents)} uploaded", variant="blue")
+        if documents
+        else ""
+    )
+    with st.container(border=True, key=f"dm_card_recent_{'sm' if compact else 'lg'}"):
+        _render_html(
+            f"""
+            <div class="dm-card-header">
+            <p class="dm-card-title">Uploaded Documents</p>
+            {count_badge}
+            </div>
+            <p class="dm-card-desc">Validated PDFs held in your current browser session.</p>
+            """
+        )
+        _render_document_list(key_prefix="recent", compact=compact)
 
 
 def render_getting_started() -> None:
@@ -419,10 +608,10 @@ def render_getting_started() -> None:
             <span class="dm-step-num dm-step-num-active">1</span>
             <div class="dm-step-body">
             <div class="dm-step-title-row">
-            <span class="dm-step-title">Upload a PDF</span>
-            <span class="dm-step-tag dm-step-tag-ready">UI ready</span>
+            <span class="dm-step-title">Upload &amp; validate PDFs</span>
+            <span class="dm-step-tag dm-step-tag-ready">Active</span>
             </div>
-            <div class="dm-step-desc">Stage a document directly in the workspace.</div>
+            <div class="dm-step-desc">Verify file integrity, prevent duplicates, and read page counts.</div>
             </div>
             </div>
             <div class="dm-step-item">
@@ -541,8 +730,8 @@ def render_dashboard() -> None:
     render_page_header(
         title="Your Documents. Your Intelligence.",
         subtitle="Upload, understand, and interact with your documents using AI.",
-        badge_text="Frontend ready · Backend pending",
-        badge_variant="amber",
+        badge_text="PDF upload ready · RAG pending",
+        badge_variant="blue",
     )
 
     show_side_panel = st.session_state.get("show_doc_info", True) or st.session_state.get(
@@ -572,62 +761,48 @@ def render_documents_view() -> None:
     """Render the dedicated My Documents management view."""
     render_page_header(
         title="My Documents",
-        subtitle="Stage PDFs for preview and monitor document processing readiness.",
-        badge_text="Storage not connected",
+        subtitle="Upload, validate, and manage PDFs held in your current session.",
+        badge_text="Session memory only",
         badge_variant="neutral",
     )
 
     render_document_upload(key_prefix="documents")
 
-    staged = st.session_state.get("staged_document")
+    documents: dict[str, dict[str, Any]] = st.session_state.get("uploaded_documents", {})
     with st.container(border=True, key="dm_card_doc_library"):
-        _render_html(
-            """
-            <div class="dm-card-header">
-            <p class="dm-card-title">Document Library</p>
-            </div>
-            <p class="dm-card-desc">
-            Persistent document storage and indexing are not implemented yet.
-            </p>
-            """
-        )
-        if staged is None:
-            render_empty_state(
-                title="Your document library is empty",
-                description=(
-                    "No processed documents are available. Once backend extraction and "
-                    "vector storage are connected, uploaded PDFs will appear here with "
-                    "page counts and indexing status."
-                ),
-                icon_svg=_EMPTY_DOC_SVG,
-                large=True,
+        header_col, action_col = st.columns([3.8, 1.2], vertical_alignment="center")
+        with header_col:
+            count_badge = (
+                _badge_html(
+                    f"{len(documents)} document" if len(documents) == 1 else f"{len(documents)} documents",
+                    variant="blue",
+                )
+                if documents
+                else ""
             )
-        else:
-            safe_name = html.escape(staged["name"])
-            safe_size = html.escape(_format_file_size(staged["size_bytes"]))
-            status_pill = _badge_html("Pending backend", variant="amber", dot=True)
             _render_html(
                 f"""
-                <div class="dm-doc-row dm-doc-row-head">
-                <span>Document</span>
-                <span>Type</span>
-                <span>Size</span>
-                <span>Pages</span>
-                <span>Status</span>
+                <div class="dm-card-header">
+                <p class="dm-card-title">Document Library</p>
+                {count_badge}
                 </div>
-                <div class="dm-doc-row dm-doc-row-body">
-                <span class="dm-doc-name" title="{safe_name}">{safe_name}</span>
-                <span>PDF</span>
-                <span>{safe_size}</span>
-                <span class="dm-kv-empty">Not processed</span>
-                <span>{status_pill}</span>
-                </div>
-                <div class="dm-footnote">
-                This file is only staged in the current browser session and has not been
-                saved, parsed, or indexed.
-                </div>
+                <p class="dm-card-desc">
+                Validated files remain available across reruns in this session only.
+                Persistent storage and text extraction are not implemented yet.
+                </p>
                 """
             )
+        with action_col:
+            if documents and st.button(
+                "Remove all",
+                icon=":material/delete_sweep:",
+                use_container_width=True,
+                key="btn_clear_all_docs",
+            ):
+                _clear_uploaded_documents()
+                st.rerun()
+
+        _render_document_list(key_prefix="library", compact=False)
 
 
 def render_conversations_view() -> None:
@@ -737,7 +912,7 @@ def render_settings_view() -> None:
                 use_container_width=True,
                 key="btn_reset_session",
             ):
-                _clear_staged_document()
+                _clear_uploaded_documents()
                 st.session_state["messages"] = []
                 st.session_state["show_doc_info"] = True
                 st.session_state["show_guide"] = True
@@ -758,7 +933,11 @@ def render_settings_view() -> None:
                 </p>
                 <div class="dm-kv-list">
                 <div class="dm-kv-row">
-                <span class="dm-kv-label">PDF Extraction (PyMuPDF)</span>
+                <span class="dm-kv-label">PDF Upload &amp; Validation (PyMuPDF)</span>
+                <span class="dm-badge dm-badge-blue">Active (session)</span>
+                </div>
+                <div class="dm-kv-row">
+                <span class="dm-kv-label">PDF Text Extraction &amp; Chunking</span>
                 <span class="dm-badge dm-badge-neutral">Not connected</span>
                 </div>
                 <div class="dm-kv-row">

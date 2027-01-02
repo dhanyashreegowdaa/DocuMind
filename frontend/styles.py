@@ -917,6 +917,62 @@ footer {
     white-space: nowrap;
 }
 
+.dm-doc-item-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    padding: 0.55rem 0.65rem;
+    background-color: var(--dm-bg);
+    border: 1px solid var(--dm-border);
+    border-radius: 8px;
+    min-width: 0;
+}
+
+.dm-doc-item-top {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    min-width: 0;
+}
+
+.dm-doc-item-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.35rem 0.6rem;
+    font-size: 0.74rem;
+    color: var(--dm-text-muted);
+}
+
+.dm-pdf-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.1rem 0.38rem;
+    border-radius: 5px;
+    font-size: 0.66rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    color: var(--dm-accent-hover);
+    background-color: var(--dm-accent-soft);
+    border: 1px solid var(--dm-accent-border);
+    flex-shrink: 0;
+}
+
+.dm-doc-lib-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.4rem 0.9rem;
+    font-size: 0.78rem;
+    color: var(--dm-text-secondary);
+}
+
+@media (max-width: 960px) {
+    .dm-doc-row {
+        grid-template-columns: 1.5fr 0.7fr 0.9fr;
+    }
+}
+
 .dm-session-card {
     display: flex;
     align-items: center;
