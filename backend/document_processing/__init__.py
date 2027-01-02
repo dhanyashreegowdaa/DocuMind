@@ -1,5 +1,10 @@
-"""Document ingestion and validation utilities for DocuMind."""
+"""Document ingestion, validation, and text extraction utilities for DocuMind."""
 
+from backend.document_processing.text_extractor import (
+    PDFTextExtractionError,
+    extract_text_from_pdf,
+    format_extracted_text_for_download,
+)
 from backend.document_processing.upload_handler import (
     DEFAULT_MAX_SIZE_MB,
     PDF_SIGNATURE,
@@ -14,10 +19,13 @@ from backend.document_processing.upload_handler import (
 
 __all__ = [
     "DEFAULT_MAX_SIZE_MB",
+    "PDFTextExtractionError",
     "PDF_SIGNATURE",
     "PDFValidationError",
     "PDFValidationResult",
     "compute_content_hash",
+    "extract_text_from_pdf",
+    "format_extracted_text_for_download",
     "format_file_size",
     "get_pdf_metadata",
     "read_uploaded_bytes",

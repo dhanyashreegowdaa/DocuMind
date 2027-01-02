@@ -997,6 +997,68 @@ footer {
     color: var(--dm-text-muted);
     margin-top: 0.15rem;
 }
+
+/* Extraction summary metrics */
+.dm-metric-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0.65rem;
+    margin: 0.65rem 0 0.75rem 0;
+}
+
+@media (max-width: 900px) {
+    .dm-metric-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+.dm-metric-card {
+    background-color: var(--dm-bg);
+    border: 1px solid var(--dm-border);
+    border-radius: 9px;
+    padding: 0.65rem 0.75rem;
+}
+
+.dm-metric-label {
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: var(--dm-text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 0.2rem;
+}
+
+.dm-metric-value {
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: var(--dm-text);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.25;
+}
+
+/* Expandable extracted-page viewer */
+[data-testid="stMain"] [data-testid="stExpander"] {
+    border: 1px solid var(--dm-border) !important;
+    border-radius: 9px !important;
+    background-color: var(--dm-surface) !important;
+    margin-bottom: 0.45rem !important;
+}
+
+[data-testid="stMain"] [data-testid="stExpander"] summary {
+    font-size: 0.84rem !important;
+    font-weight: 500 !important;
+    color: var(--dm-text) !important;
+}
+
+[data-testid="stMain"] [data-testid="stCode"],
+[data-testid="stMain"] [data-testid="stCode"] pre {
+    background-color: var(--dm-bg) !important;
+    color: var(--dm-text) !important;
+    border: 1px solid var(--dm-border) !important;
+    border-radius: 8px !important;
+    font-size: 0.82rem !important;
+    line-height: 1.55 !important;
+}
 </style>
 """
 

@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import html
+from pathlib import Path
 from typing import Any
 
 import streamlit as st
 
+from backend.document_processing.text_extractor import (
+    PDFTextExtractionError,
+    extract_text_from_pdf,
+    format_extracted_text_for_download,
+)
 from backend.document_processing.upload_handler import (
     DEFAULT_MAX_SIZE_MB,
     PDFValidationError,
@@ -103,6 +109,7 @@ def init_session_state() -> None:
         "active_view": VIEW_WORKSPACE,
         "messages": [],
         "uploaded_documents": {},
+        "extracted_texts": {},
         "selected_document_id": None,
         "upload_feedback": [],
         "show_doc_info": True,
@@ -117,17 +124,19 @@ def init_session_state() -> None:
 
 
 def _clear_uploaded_documents() -> None:
-    """Remove all uploaded PDFs from the current session and reset the uploader."""
+    """Remove all uploaded PDFs and cached extractions from the current session."""
     st.session_state["uploaded_documents"] = {}
+    st.session_state["extracted_texts"] = {}
     st.session_state["selected_document_id"] = None
     st.session_state["upload_feedback"] = []
     st.session_state["uploader_nonce"] += 1
 
 
 def _remove_document(content_hash: str) -> None:
-    """Remove a single validated document from the current session."""
+    """Remove a single validated document and its cached extraction from the session."""
     documents: dict[str, dict[str, Any]] = st.session_state["uploaded_documents"]
     removed = documents.pop(content_hash, None)
+    st.session_state["extracted_texts"].pop(content_hash, None)
     if st.session_state.get("selected_document_id") == content_hash:
         st.session_state["selected_document_id"] = next(iter(documents), None)
     if removed is not None:
@@ -137,6 +146,24 @@ def _remove_document(content_hash: str) -> None:
                 "message": f"Removed '{removed['filename']}' from the current session.",
             }
         ]
+
+
+def _sync_selected_document(widget_key: str) -> None:
+    """Keep selected_document_id aligned before columns rerender."""
+    st.session_state["selected_document_id"] = st.session_state[widget_key]
+
+
+def _document_status_meta(doc_id: str) -> tuple[str, str, str]:
+    """Return (badge_text, badge_variant, row_status_label) for a session document."""
+    extraction = st.session_state.get("extracted_texts", {}).get(doc_id)
+    if extraction is None:
+        return ("Not extracted", "amber", "Validated · Not extracted")
+    status = extraction.get("status")
+    if status == "success":
+        return ("Text extracted", "blue", "Text extracted")
+    if status == "partial":
+        return ("Partial text", "amber", "Extracted (empty pages)")
+    return ("No text found", "amber", "No extractable text")
 
 
 def _page_label(page_count: int) -> str:
@@ -435,7 +462,8 @@ def render_document_info_panel() -> None:
             selected_id = doc_ids[0]
             st.session_state["selected_document_id"] = selected_id
 
-        status_badge = _badge_html("Not processed", variant="amber", dot=True)
+        badge_text, badge_variant, status_label = _document_status_meta(selected_id)
+        status_badge = _badge_html(badge_text, variant=badge_variant, dot=True)
         _render_html(
             f"""
             <div class="dm-card-header">
@@ -446,19 +474,22 @@ def render_document_info_panel() -> None:
         )
 
         if len(doc_ids) > 1:
-            selected_id = st.selectbox(
+            selector_key = "doc_info_selector"
+            st.selectbox(
                 "Inspect document",
                 options=doc_ids,
                 index=doc_ids.index(selected_id),
                 format_func=lambda doc_id: documents[doc_id]["filename"],
-                key="doc_info_selector",
+                key=selector_key,
+                on_change=_sync_selected_document,
+                args=(selector_key,),
             )
-            st.session_state["selected_document_id"] = selected_id
 
         doc = documents[selected_id]
         safe_name = html.escape(doc["filename"])
         safe_size = html.escape(doc["formatted_size"])
         safe_pages = html.escape(_page_label(doc["page_count"]))
+        safe_status = html.escape(status_label)
 
         _render_html(
             f"""
@@ -481,12 +512,12 @@ def render_document_info_panel() -> None:
             </div>
             <div class="dm-kv-row">
             <span class="dm-kv-label">Processing status</span>
-            <span class="dm-kv-value">Validated &middot; Not processed</span>
+            <span class="dm-kv-value">{safe_status}</span>
             </div>
             </div>
             <div class="dm-footnote">
-            Verified in memory only. Text extraction, chunking, embeddings, and AI
-            question answering are not active yet.
+            Stored in session memory only. Chunking, embeddings, and AI question
+            answering are not active yet.
             </div>
             """
         )
@@ -512,6 +543,7 @@ def _render_document_list(key_prefix: str, compact: bool = True) -> None:
         safe_name = html.escape(doc["filename"])
         safe_size = html.escape(doc["formatted_size"])
         safe_pages = html.escape(_page_label(doc["page_count"]))
+        badge_text, badge_variant, status_label = _document_status_meta(doc_id)
 
         if compact:
             info_col, btn_col = st.columns([4.2, 0.9], vertical_alignment="center")
@@ -528,7 +560,7 @@ def _render_document_list(key_prefix: str, compact: bool = True) -> None:
                     <span>&middot;</span>
                     <span>{safe_pages}</span>
                     <span>&middot;</span>
-                    <span>Not processed</span>
+                    <span>{html.escape(badge_text)}</span>
                     </div>
                     </div>
                     """
@@ -544,7 +576,7 @@ def _render_document_list(key_prefix: str, compact: bool = True) -> None:
                     _remove_document(doc_id)
                     st.rerun()
         else:
-            status_pill = _badge_html("Validated · Not processed", variant="amber", dot=True)
+            status_pill = _badge_html(status_label, variant=badge_variant, dot=True)
             info_col, btn_col = st.columns([5.0, 1.0], vertical_alignment="center")
             with info_col:
                 _render_html(
@@ -572,6 +604,192 @@ def _render_document_list(key_prefix: str, compact: bool = True) -> None:
                 ):
                     _remove_document(doc_id)
                     st.rerun()
+
+
+def render_text_extraction_panel(key_prefix: str = "workspace") -> None:
+    """Render on-demand page-level PDF text extraction with metrics and download."""
+    documents: dict[str, dict[str, Any]] = st.session_state.get("uploaded_documents", {})
+    extracted_texts: dict[str, dict[str, Any]] = st.session_state.get("extracted_texts", {})
+
+    with st.container(border=True, key=f"dm_card_extraction_{key_prefix}"):
+        if not documents:
+            status_badge = _badge_html("No document", variant="neutral", dot=True)
+            _render_html(
+                f"""
+                <div class="dm-card-header">
+                <p class="dm-card-title">Text Extraction</p>
+                {status_badge}
+                </div>
+                <p class="dm-card-desc">
+                Extract readable text page by page while preserving original page numbers.
+                </p>
+                """
+            )
+            render_empty_state(
+                title="No document selected for extraction",
+                description=(
+                    "Upload a valid PDF above, then extract its text to inspect page-level "
+                    "content, empty pages, and character counts."
+                ),
+                icon_svg=_EMPTY_DOC_SVG,
+            )
+            return
+
+        doc_ids = list(documents.keys())
+        selected_id = st.session_state.get("selected_document_id")
+        if selected_id not in documents:
+            selected_id = doc_ids[0]
+            st.session_state["selected_document_id"] = selected_id
+
+        badge_text, badge_variant, _ = _document_status_meta(selected_id)
+        status_badge = _badge_html(badge_text, variant=badge_variant, dot=True)
+        _render_html(
+            f"""
+            <div class="dm-card-header">
+            <p class="dm-card-title">Text Extraction</p>
+            {status_badge}
+            </div>
+            <p class="dm-card-desc">
+            Extract text from every page using PyMuPDF. Results are cached in this
+            session so reruns do not re-process the document.
+            </p>
+            """
+        )
+
+        # Avoid duplicating the Document Information selector on the workspace view.
+        show_selector = len(doc_ids) > 1 and (
+            key_prefix != "workspace" or not st.session_state.get("show_doc_info", True)
+        )
+        if show_selector:
+            selector_key = f"extract_selector_{key_prefix}"
+            st.selectbox(
+                "Document to extract",
+                options=doc_ids,
+                index=doc_ids.index(selected_id),
+                format_func=lambda doc_id: documents[doc_id]["filename"],
+                key=selector_key,
+                on_change=_sync_selected_document,
+                args=(selector_key,),
+            )
+
+        doc = documents[selected_id]
+        extraction = extracted_texts.get(selected_id)
+        safe_name = html.escape(doc["filename"])
+        safe_pages = html.escape(_page_label(doc["page_count"]))
+
+        _render_html(
+            f"""
+            <div class="dm-doc-item-card" style="margin-bottom: 0.65rem;">
+            <div class="dm-doc-item-top">
+            <span class="dm-pdf-pill">PDF</span>
+            <span class="dm-doc-name" title="{safe_name}">{safe_name}</span>
+            </div>
+            <div class="dm-doc-item-meta">
+            <span>{html.escape(doc["formatted_size"])}</span>
+            <span>&middot;</span>
+            <span>{safe_pages}</span>
+            </div>
+            </div>
+            """
+        )
+
+        if extraction is None:
+            if st.button(
+                "Extract Text",
+                icon=":material/text_snippet:",
+                type="primary",
+                key=f"btn_extract_{key_prefix}_{selected_id[:12]}",
+            ):
+                try:
+                    extracted_texts[selected_id] = extract_text_from_pdf(doc["data"])
+                except PDFTextExtractionError as exc:
+                    st.error(str(exc), icon=":material/error:")
+                else:
+                    st.rerun()
+            return
+
+        status = extraction["status"]
+        message = extraction["message"]
+        if status == "success":
+            st.success(message, icon=":material/check_circle:")
+        else:
+            st.warning(message, icon=":material/warning:")
+
+        empty_pages: list[int] = extraction["empty_pages"]
+        _render_html(
+            f"""
+            <div class="dm-metric-grid">
+            <div class="dm-metric-card">
+            <div class="dm-metric-label">Total Pages</div>
+            <div class="dm-metric-value">{extraction["total_pages"]}</div>
+            </div>
+            <div class="dm-metric-card">
+            <div class="dm-metric-label">Total Characters</div>
+            <div class="dm-metric-value">{extraction["total_characters"]:,}</div>
+            </div>
+            <div class="dm-metric-card">
+            <div class="dm-metric-label">Pages with Text</div>
+            <div class="dm-metric-value">{extraction["pages_with_text"]}</div>
+            </div>
+            <div class="dm-metric-card">
+            <div class="dm-metric-label">Empty Pages</div>
+            <div class="dm-metric-value">{len(empty_pages)}</div>
+            </div>
+            </div>
+            """
+        )
+
+        if empty_pages:
+            empty_numbers = ", ".join(str(num) for num in empty_pages)
+            st.caption(f"Pages with no extractable text: {empty_numbers}")
+
+        action_cols = st.columns([1.6, 1.1, 2.3])
+        with action_cols[0]:
+            if extraction["total_characters"] > 0:
+                download_name = f"{Path(doc['filename']).stem}_extracted.txt"
+                download_payload = format_extracted_text_for_download(
+                    doc["filename"],
+                    extraction,
+                )
+                st.download_button(
+                    "Download .txt",
+                    data=download_payload,
+                    file_name=download_name,
+                    mime="text/plain; charset=utf-8",
+                    icon=":material/download:",
+                    use_container_width=True,
+                    key=f"btn_download_txt_{key_prefix}_{selected_id[:12]}",
+                )
+        with action_cols[1]:
+            if st.button(
+                "Re-extract",
+                icon=":material/refresh:",
+                use_container_width=True,
+                key=f"btn_reextract_{key_prefix}_{selected_id[:12]}",
+            ):
+                try:
+                    extracted_texts[selected_id] = extract_text_from_pdf(doc["data"])
+                except PDFTextExtractionError as exc:
+                    st.error(str(exc), icon=":material/error:")
+                else:
+                    st.rerun()
+
+        st.markdown("**Extracted text by page**")
+        for page in extraction["pages"]:
+            page_number = page["page_number"]
+            page_text = page["text"]
+            if page_text:
+                label = f"Page {page_number} · {len(page_text):,} chars"
+            else:
+                label = f"Page {page_number} · No extractable text"
+            with st.expander(label, expanded=(page_number == 1 and bool(page_text))):
+                if page_text:
+                    st.code(page_text, language=None, wrap_lines=True)
+                else:
+                    st.caption(
+                        "No extractable text was found on this page. It may be blank, "
+                        "scanned, or image-only (OCR is not implemented yet)."
+                    )
 
 
 def render_recent_documents(compact: bool = True) -> None:
@@ -615,23 +833,23 @@ def render_getting_started() -> None:
             </div>
             </div>
             <div class="dm-step-item">
-            <span class="dm-step-num dm-step-num-planned">2</span>
+            <span class="dm-step-num dm-step-num-active">2</span>
             <div class="dm-step-body">
             <div class="dm-step-title-row">
-            <span class="dm-step-title">Extract &amp; index</span>
-            <span class="dm-step-tag">Planned</span>
+            <span class="dm-step-title">Extract page text</span>
+            <span class="dm-step-tag dm-step-tag-ready">Active</span>
             </div>
-            <div class="dm-step-desc">Chunk text, generate embeddings, and store vectors.</div>
+            <div class="dm-step-desc">Extract text per page with metadata and blank-page detection.</div>
             </div>
             </div>
             <div class="dm-step-item">
             <span class="dm-step-num dm-step-num-planned">3</span>
             <div class="dm-step-body">
             <div class="dm-step-title-row">
-            <span class="dm-step-title">Ask with citations</span>
+            <span class="dm-step-title">Index &amp; ask with citations</span>
             <span class="dm-step-tag">Planned</span>
             </div>
-            <div class="dm-step-desc">Receive grounded answers linked to source pages.</div>
+            <div class="dm-step-desc">Chunk text, store embeddings, and answer with source pages.</div>
             </div>
             </div>
             </div>
@@ -730,7 +948,7 @@ def render_dashboard() -> None:
     render_page_header(
         title="Your Documents. Your Intelligence.",
         subtitle="Upload, understand, and interact with your documents using AI.",
-        badge_text="PDF upload ready · RAG pending",
+        badge_text="Text extraction ready · RAG pending",
         badge_variant="blue",
     )
 
@@ -746,6 +964,7 @@ def render_dashboard() -> None:
 
     with main_col:
         render_document_upload(key_prefix="workspace")
+        render_text_extraction_panel(key_prefix="workspace")
         render_chat_workspace()
 
     if side_col is not None:
@@ -787,8 +1006,8 @@ def render_documents_view() -> None:
                 {count_badge}
                 </div>
                 <p class="dm-card-desc">
-                Validated files remain available across reruns in this session only.
-                Persistent storage and text extraction are not implemented yet.
+                Validated files and cached text extractions remain available across
+                reruns in this session only. Persistent storage is not implemented yet.
                 </p>
                 """
             )
@@ -803,6 +1022,8 @@ def render_documents_view() -> None:
                 st.rerun()
 
         _render_document_list(key_prefix="library", compact=False)
+
+    render_text_extraction_panel(key_prefix="documents")
 
 
 def render_conversations_view() -> None:
@@ -937,11 +1158,11 @@ def render_settings_view() -> None:
                 <span class="dm-badge dm-badge-blue">Active (session)</span>
                 </div>
                 <div class="dm-kv-row">
-                <span class="dm-kv-label">PDF Text Extraction &amp; Chunking</span>
-                <span class="dm-badge dm-badge-neutral">Not connected</span>
+                <span class="dm-kv-label">PDF Text Extraction (PyMuPDF)</span>
+                <span class="dm-badge dm-badge-blue">Active (session)</span>
                 </div>
                 <div class="dm-kv-row">
-                <span class="dm-kv-label">Embeddings (Sentence Transformers)</span>
+                <span class="dm-kv-label">Text Chunking &amp; Embeddings</span>
                 <span class="dm-badge dm-badge-neutral">Not configured</span>
                 </div>
                 <div class="dm-kv-row">
