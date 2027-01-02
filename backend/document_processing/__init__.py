@@ -1,5 +1,10 @@
-"""Document ingestion, validation, and text extraction utilities for DocuMind."""
+"""Document ingestion, validation, extraction, and chunking utilities for DocuMind."""
 
+from backend.document_processing.chunker import (
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE,
+    chunk_document,
+)
 from backend.document_processing.text_extractor import (
     PDFTextExtractionError,
     extract_text_from_pdf,
@@ -18,11 +23,14 @@ from backend.document_processing.upload_handler import (
 )
 
 __all__ = [
+    "DEFAULT_CHUNK_OVERLAP",
+    "DEFAULT_CHUNK_SIZE",
     "DEFAULT_MAX_SIZE_MB",
     "PDFTextExtractionError",
     "PDF_SIGNATURE",
     "PDFValidationError",
     "PDFValidationResult",
+    "chunk_document",
     "compute_content_hash",
     "extract_text_from_pdf",
     "format_extracted_text_for_download",

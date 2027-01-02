@@ -8,6 +8,11 @@ from typing import Any
 
 import streamlit as st
 
+from backend.document_processing.chunker import (
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE,
+    chunk_document,
+)
 from backend.document_processing.text_extractor import (
     PDFTextExtractionError,
     extract_text_from_pdf,
@@ -110,6 +115,7 @@ def init_session_state() -> None:
         "messages": [],
         "uploaded_documents": {},
         "extracted_texts": {},
+        "document_chunks": {},
         "selected_document_id": None,
         "upload_feedback": [],
         "show_doc_info": True,
@@ -124,19 +130,21 @@ def init_session_state() -> None:
 
 
 def _clear_uploaded_documents() -> None:
-    """Remove all uploaded PDFs and cached extractions from the current session."""
+    """Remove all uploaded PDFs, extractions, and chunks from the current session."""
     st.session_state["uploaded_documents"] = {}
     st.session_state["extracted_texts"] = {}
+    st.session_state["document_chunks"] = {}
     st.session_state["selected_document_id"] = None
     st.session_state["upload_feedback"] = []
     st.session_state["uploader_nonce"] += 1
 
 
 def _remove_document(content_hash: str) -> None:
-    """Remove a single validated document and its cached extraction from the session."""
+    """Remove a single document along with its cached extraction and chunks."""
     documents: dict[str, dict[str, Any]] = st.session_state["uploaded_documents"]
     removed = documents.pop(content_hash, None)
     st.session_state["extracted_texts"].pop(content_hash, None)
+    st.session_state["document_chunks"].pop(content_hash, None)
     if st.session_state.get("selected_document_id") == content_hash:
         st.session_state["selected_document_id"] = next(iter(documents), None)
     if removed is not None:
@@ -155,6 +163,11 @@ def _sync_selected_document(widget_key: str) -> None:
 
 def _document_status_meta(doc_id: str) -> tuple[str, str, str]:
     """Return (badge_text, badge_variant, row_status_label) for a session document."""
+    chunk_record = st.session_state.get("document_chunks", {}).get(doc_id)
+    if chunk_record is not None:
+        count = len(chunk_record["chunks"])
+        label = f"{count} chunk" if count == 1 else f"{count} chunks"
+        return ("Chunked", "blue", f"Chunked ({label})")
     extraction = st.session_state.get("extracted_texts", {}).get(doc_id)
     if extraction is None:
         return ("Not extracted", "amber", "Validated · Not extracted")
@@ -516,7 +529,7 @@ def render_document_info_panel() -> None:
             </div>
             </div>
             <div class="dm-footnote">
-            Stored in session memory only. Chunking, embeddings, and AI question
+            Stored in session memory only. Embeddings, vector search, and AI question
             answering are not active yet.
             </div>
             """
@@ -702,6 +715,7 @@ def render_text_extraction_panel(key_prefix: str = "workspace") -> None:
             ):
                 try:
                     extracted_texts[selected_id] = extract_text_from_pdf(doc["data"])
+                    st.session_state["document_chunks"].pop(selected_id, None)
                 except PDFTextExtractionError as exc:
                     st.error(str(exc), icon=":material/error:")
                 else:
@@ -769,6 +783,7 @@ def render_text_extraction_panel(key_prefix: str = "workspace") -> None:
             ):
                 try:
                     extracted_texts[selected_id] = extract_text_from_pdf(doc["data"])
+                    st.session_state["document_chunks"].pop(selected_id, None)
                 except PDFTextExtractionError as exc:
                     st.error(str(exc), icon=":material/error:")
                 else:
@@ -790,6 +805,210 @@ def render_text_extraction_panel(key_prefix: str = "workspace") -> None:
                         "No extractable text was found on this page. It may be blank, "
                         "scanned, or image-only (OCR is not implemented yet)."
                     )
+
+
+def render_chunking_panel(key_prefix: str = "workspace") -> None:
+    """Render on-demand overlapping text chunking for extracted PDF documents."""
+    documents: dict[str, dict[str, Any]] = st.session_state.get("uploaded_documents", {})
+    extracted_texts: dict[str, dict[str, Any]] = st.session_state.get("extracted_texts", {})
+    document_chunks: dict[str, dict[str, Any]] = st.session_state.get("document_chunks", {})
+
+    with st.container(border=True, key=f"dm_card_chunking_{key_prefix}"):
+        if not documents:
+            badge = _badge_html("No document", variant="neutral", dot=True)
+            _render_html(
+                f"""
+                <div class="dm-card-header">
+                <p class="dm-card-title">Text Chunking</p>
+                {badge}
+                </div>
+                <p class="dm-card-desc">
+                Split extracted page text into overlapping chunks while preserving page
+                provenance and document identifiers.
+                </p>
+                """
+            )
+            render_empty_state(
+                title="No extracted document ready to chunk",
+                description=(
+                    "Upload a PDF and extract its text first, then generate overlapping "
+                    "chunks for inspection here."
+                ),
+                icon_svg=_EMPTY_DOC_SVG,
+            )
+            return
+
+        selected_id = st.session_state.get("selected_document_id")
+        if selected_id not in documents:
+            selected_id = next(iter(documents))
+            st.session_state["selected_document_id"] = selected_id
+
+        doc = documents[selected_id]
+        extraction = extracted_texts.get(selected_id)
+        cached_chunk_entry = document_chunks.get(selected_id)
+
+        if cached_chunk_entry is not None:
+            chunk_badge = _badge_html(
+                f"{len(cached_chunk_entry['chunks'])} chunks",
+                variant="blue",
+                dot=True,
+            )
+        elif extraction is None:
+            chunk_badge = _badge_html("Extraction required", variant="neutral", dot=True)
+        elif extraction["total_characters"] == 0:
+            chunk_badge = _badge_html("No text to chunk", variant="amber", dot=True)
+        else:
+            chunk_badge = _badge_html("Ready to chunk", variant="amber", dot=True)
+
+        _render_html(
+            f"""
+            <div class="dm-card-header">
+            <p class="dm-card-title">Text Chunking</p>
+            {chunk_badge}
+            </div>
+            <p class="dm-card-desc">
+            Create overlapping, boundary-aware chunks from extracted page text. Each
+            chunk retains its original 1-based page number and document ID.
+            </p>
+            """
+        )
+
+        if extraction is None:
+            render_empty_state(
+                title="Extract text before chunking",
+                description=(
+                    f"Run Text Extraction on '{doc['filename']}' to unlock document chunking."
+                ),
+                icon_svg=_EMPTY_DOC_SVG,
+            )
+            return
+
+        if extraction["total_characters"] == 0:
+            render_empty_state(
+                title="No extractable text available",
+                description=(
+                    "This document has no extractable text to split into chunks. "
+                    "Scanned or image-only PDFs require OCR (not implemented yet)."
+                ),
+                icon_svg=_EMPTY_DOC_SVG,
+            )
+            return
+
+        ctrl_size, ctrl_overlap, ctrl_btn = st.columns(
+            [1.2, 1.2, 1.2],
+            vertical_alignment="bottom",
+        )
+        with ctrl_size:
+            chunk_size = int(
+                st.number_input(
+                    "Chunk size (chars)",
+                    min_value=50,
+                    max_value=4000,
+                    value=DEFAULT_CHUNK_SIZE,
+                    step=50,
+                    key=f"chunk_size_{key_prefix}_{selected_id[:12]}",
+                )
+            )
+        with ctrl_overlap:
+            overlap = int(
+                st.number_input(
+                    "Overlap (chars)",
+                    min_value=0,
+                    max_value=3999,
+                    value=DEFAULT_CHUNK_OVERLAP,
+                    step=25,
+                    key=f"chunk_overlap_{key_prefix}_{selected_id[:12]}",
+                )
+            )
+
+        invalid_config = overlap >= chunk_size
+        button_label = "Re-chunk" if cached_chunk_entry is not None else "Chunk Document"
+        with ctrl_btn:
+            run_chunking = st.button(
+                button_label,
+                icon=":material/segment:",
+                type="primary" if cached_chunk_entry is None else "secondary",
+                use_container_width=True,
+                disabled=invalid_config,
+                key=f"btn_chunk_{key_prefix}_{selected_id[:12]}",
+            )
+
+        if invalid_config:
+            st.warning(
+                "Overlap must be smaller than chunk size.",
+                icon=":material/warning:",
+            )
+        elif run_chunking:
+            try:
+                generated_chunks = chunk_document(
+                    extraction["pages"],
+                    chunk_size=chunk_size,
+                    overlap=overlap,
+                    document_id=selected_id,
+                )
+            except ValueError as exc:
+                st.error(str(exc), icon=":material/error:")
+            else:
+                document_chunks[selected_id] = {
+                    "chunk_size": chunk_size,
+                    "overlap": overlap,
+                    "chunks": generated_chunks,
+                }
+                st.rerun()
+
+        if cached_chunk_entry is None:
+            st.caption(
+                f"Default settings: {DEFAULT_CHUNK_SIZE} character chunk size with "
+                f"{DEFAULT_CHUNK_OVERLAP} character overlap. Click Chunk Document to generate chunks."
+            )
+            return
+
+        chunks: list[dict[str, Any]] = cached_chunk_entry["chunks"]
+        applied_size: int = cached_chunk_entry["chunk_size"]
+        applied_overlap: int = cached_chunk_entry["overlap"]
+
+        _render_html(
+            f"""
+            <div class="dm-metric-grid" style="grid-template-columns: repeat(3, minmax(0, 1fr));">
+            <div class="dm-metric-card">
+            <div class="dm-metric-label">Total Chunks</div>
+            <div class="dm-metric-value">{len(chunks)}</div>
+            </div>
+            <div class="dm-metric-card">
+            <div class="dm-metric-label">Chunk Size</div>
+            <div class="dm-metric-value">{applied_size} chars</div>
+            </div>
+            <div class="dm-metric-card">
+            <div class="dm-metric-label">Overlap</div>
+            <div class="dm-metric-value">{applied_overlap} chars</div>
+            </div>
+            </div>
+            """
+        )
+
+        if not invalid_config and (chunk_size != applied_size or overlap != applied_overlap):
+            st.caption(
+                f"Displayed chunks use {applied_size} chars / {applied_overlap} overlap. "
+                "Click Re-chunk to apply the updated settings."
+            )
+
+        if not chunks:
+            render_empty_state(
+                title="No chunks generated",
+                description="No non-empty text segments were produced from this document.",
+                icon_svg=_EMPTY_DOC_SVG,
+            )
+            return
+
+        st.markdown("**Chunk previews**")
+        for chunk in chunks:
+            chunk_idx = chunk["chunk_index"]
+            page_num = chunk["page_number"]
+            char_count = chunk["character_count"]
+            label = f"Chunk #{chunk_idx} · Page {page_num} · {char_count:,} chars"
+            with st.expander(label, expanded=(chunk_idx == 0)):
+                st.caption(f"Chunk ID: `{chunk['chunk_id']}` · Document ID: `{chunk['document_id'][:12]}…`")
+                st.code(chunk["text"], language=None, wrap_lines=True)
 
 
 def render_recent_documents(compact: bool = True) -> None:
@@ -836,20 +1055,20 @@ def render_getting_started() -> None:
             <span class="dm-step-num dm-step-num-active">2</span>
             <div class="dm-step-body">
             <div class="dm-step-title-row">
-            <span class="dm-step-title">Extract page text</span>
+            <span class="dm-step-title">Extract &amp; chunk text</span>
             <span class="dm-step-tag dm-step-tag-ready">Active</span>
             </div>
-            <div class="dm-step-desc">Extract text per page with metadata and blank-page detection.</div>
+            <div class="dm-step-desc">Extract page text and split into overlapping chunks with provenance.</div>
             </div>
             </div>
             <div class="dm-step-item">
             <span class="dm-step-num dm-step-num-planned">3</span>
             <div class="dm-step-body">
             <div class="dm-step-title-row">
-            <span class="dm-step-title">Index &amp; ask with citations</span>
+            <span class="dm-step-title">Embed &amp; ask with citations</span>
             <span class="dm-step-tag">Planned</span>
             </div>
-            <div class="dm-step-desc">Chunk text, store embeddings, and answer with source pages.</div>
+            <div class="dm-step-desc">Index vectors and answer questions linked to source pages.</div>
             </div>
             </div>
             </div>
@@ -948,7 +1167,7 @@ def render_dashboard() -> None:
     render_page_header(
         title="Your Documents. Your Intelligence.",
         subtitle="Upload, understand, and interact with your documents using AI.",
-        badge_text="Text extraction ready · RAG pending",
+        badge_text="Chunking ready · RAG pending",
         badge_variant="blue",
     )
 
@@ -965,6 +1184,7 @@ def render_dashboard() -> None:
     with main_col:
         render_document_upload(key_prefix="workspace")
         render_text_extraction_panel(key_prefix="workspace")
+        render_chunking_panel(key_prefix="workspace")
         render_chat_workspace()
 
     if side_col is not None:
@@ -1024,6 +1244,7 @@ def render_documents_view() -> None:
         _render_document_list(key_prefix="library", compact=False)
 
     render_text_extraction_panel(key_prefix="documents")
+    render_chunking_panel(key_prefix="documents")
 
 
 def render_conversations_view() -> None:
@@ -1162,7 +1383,11 @@ def render_settings_view() -> None:
                 <span class="dm-badge dm-badge-blue">Active (session)</span>
                 </div>
                 <div class="dm-kv-row">
-                <span class="dm-kv-label">Text Chunking &amp; Embeddings</span>
+                <span class="dm-kv-label">Document Text Chunking</span>
+                <span class="dm-badge dm-badge-blue">Active (session)</span>
+                </div>
+                <div class="dm-kv-row">
+                <span class="dm-kv-label">Embeddings (Sentence Transformers)</span>
                 <span class="dm-badge dm-badge-neutral">Not configured</span>
                 </div>
                 <div class="dm-kv-row">
